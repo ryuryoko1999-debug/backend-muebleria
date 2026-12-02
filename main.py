@@ -531,75 +531,6 @@ def eliminar_cliente(
 # ADMIN - CUOTAS DE UN CLIENTE
 # ============================================================
 
-@app.get("/admin/clientes/{cliente_id}/pagos-historicos")
-def listar_pagos_historicos(
-    cliente_id: int,
-    authorization: str | None = Header(default=None),
-):
-    """Devuelve pagos individuales y constancias reconstruibles de cuotas antiguas."""
-    comprobar_admin_token(authorization)
-    conn = None
-    try:
-        conn = get_connection()
-        with conn.cursor() as cur:
-            cur.execute("""CREATE TABLE IF NOT EXISTS pagos_cuotas (
-                id BIGSERIAL PRIMARY KEY,
-                cliente_id BIGINT NOT NULL,
-                numero TEXT NOT NULL,
-                detalle_mueble TEXT NOT NULL,
-                vencimiento TEXT NOT NULL,
-                monto_aplicado NUMERIC(14,2) NOT NULL,
-                recargo_monto NUMERIC(14,2) NOT NULL DEFAULT 0,
-                fecha_pago TEXT NOT NULL,
-                creado_en TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )""")
-            cur.execute("""SELECT p.id, p.cliente_id, c.nombre, p.numero,
-                       p.detalle_mueble, p.vencimiento, p.monto_aplicado,
-                       p.recargo_monto, p.fecha_pago, false AS legado
-                FROM pagos_cuotas p
-                LEFT JOIN clientes c ON c.id = p.cliente_id
-                WHERE p.cliente_id = %s
-                ORDER BY p.creado_en DESC, p.id DESC""", (cliente_id,))
-            rows = cur.fetchall()
-            pagos = [{
-                "id": str(r[0]), "cliente_id": r[1], "nombre": r[2] or "Cliente",
-                "numero": r[3], "detalle_mueble": r[4],
-                "vencimiento": formatear_fecha(r[5]),
-                "monto_aplicado": float(r[6] or 0), "recargo_monto": float(r[7] or 0),
-                "fecha_pago": formatear_fecha(r[8]), "legado": False,
-            } for r in rows]
-            # Compatibilidad con el método anterior: cuotas marcadas pagadas
-            # que nunca generaron un registro individual en pagos_cuotas.
-            cur.execute("""SELECT q.cliente_id, q.nombre, q.numero, q.detalle_mueble,
-                       q.vencimiento, q.monto, q.fecha_pago
-                FROM cuotas q
-                WHERE q.cliente_id = %s
-                  AND LOWER(COALESCE(q.estado, '')) = 'pagado'
-                  AND NOT EXISTS (
-                    SELECT 1 FROM pagos_cuotas p
-                    WHERE p.cliente_id = q.cliente_id AND p.numero = q.numero
-                      AND p.detalle_mueble = q.detalle_mueble AND p.vencimiento = q.vencimiento
-                  )
-                ORDER BY q.fecha_pago DESC NULLS LAST, q.vencimiento DESC""", (cliente_id,))
-            legacy_rows = cur.fetchall()
-            for idx, r in enumerate(legacy_rows):
-                pagos.append({
-                    "id": f"legacy-{idx}", "cliente_id": r[0], "nombre": r[1] or "Cliente",
-                    "numero": r[2], "detalle_mueble": r[3],
-                    "vencimiento": formatear_fecha(r[4]),
-                    "monto_aplicado": float(r[5] or 0), "recargo_monto": 0,
-                    "fecha_pago": formatear_fecha(r[6]), "legado": True,
-                })
-            return pagos
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"No se pudo obtener el historial de pagos: {str(exc)}")
-    finally:
-        if conn:
-            conn.close()
-
-
 @app.get("/admin/clientes/{cliente_id}/cuotas")
 def listar_cuotas_cliente(
     cliente_id: int,
@@ -1201,6 +1132,7 @@ def health():
 class EditarCliente(BaseModel):
     nombre: Optional[str] = None
     contrasena: Optional[str] = None
+    id_nuevo: Optional[str] = None
 
     @field_validator("nombre")
     @classmethod
@@ -1218,65 +1150,94 @@ def editar_cliente(
     try:
         cliente_id_int = int(cliente_id)
     except ValueError:
-        raise HTTPException(status_code=400, detail="El ID del cliente debe ser numérico.")
+        raise HTTPException(status_code=400, detail="El ID actual del cliente debe ser numérico.")
 
-    if datos.nombre is None and datos.contrasena is None:
-        raise HTTPException(status_code=400, detail="Indicá el nombre o la contraseña a modificar.")
-    if datos.nombre is not None and not datos.nombre:
+    if datos.nombre is None and datos.contrasena is None and datos.id_nuevo is None:
+        raise HTTPException(status_code=400, detail="No se indicó ningún dato para modificar.")
+    if datos.nombre is not None and not datos.nombre.strip():
         raise HTTPException(status_code=400, detail="El nombre no puede quedar vacío.")
 
-    nueva_contrasena = (
-        contraseña_numerica(datos.contrasena)
-        if datos.contrasena is not None and datos.contrasena.strip()
-        else None
-    )
-    if datos.contrasena is not None and not datos.contrasena.strip():
-        raise HTTPException(status_code=400, detail="La contraseña no puede quedar vacía.")
+    nuevo_id = None
+    if datos.id_nuevo is not None:
+        try:
+            nuevo_id = int(str(datos.id_nuevo).strip())
+        except (ValueError, AttributeError):
+            raise HTTPException(status_code=400, detail="El DNI/ID nuevo debe ser numérico.")
+        if nuevo_id <= 0:
+            raise HTTPException(status_code=400, detail="El DNI/ID debe ser mayor a cero.")
+
+    nueva_contrasena = None
+    if datos.contrasena is not None:
+        if not datos.contrasena.strip():
+            raise HTTPException(status_code=400, detail="La contraseña no puede quedar vacía.")
+        nueva_contrasena = contraseña_numerica(datos.contrasena)
 
     conn = None
     try:
         conn = get_connection()
         with conn.cursor() as cur:
-            cur.execute("SELECT id FROM clientes WHERE id = %s", (cliente_id_int,))
+            cur.execute("SELECT id FROM clientes WHERE id = %s FOR UPDATE", (cliente_id_int,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="Cliente no encontrado.")
 
-            if datos.nombre is not None and nueva_contrasena is not None:
+            target_id = nuevo_id if nuevo_id is not None else cliente_id_int
+            if target_id != cliente_id_int:
+                cur.execute("SELECT 1 FROM clientes WHERE id = %s", (target_id,))
+                if cur.fetchone():
+                    raise HTTPException(status_code=409, detail="Ya existe otro cliente con ese DNI/ID.")
+
+                # Copiar cliente, migrar cuotas e historial y borrar el ID anterior
+                # dentro de una sola transacción: si algo falla, se revierte todo.
                 cur.execute(
-                    "UPDATE clientes SET nombre = %s, contrasena = %s WHERE id = %s",
-                    (datos.nombre, nueva_contrasena, cliente_id_int),
+                    """INSERT INTO clientes (id, nombre, contrasena)
+                       SELECT %s, nombre, contrasena FROM clientes WHERE id = %s""",
+                    (target_id, cliente_id_int),
                 )
-            elif datos.nombre is not None:
-                cur.execute(
-                    "UPDATE clientes SET nombre = %s WHERE id = %s",
-                    (datos.nombre, cliente_id_int),
-                )
-            else:
-                cur.execute(
-                    "UPDATE clientes SET contrasena = %s WHERE id = %s",
-                    (nueva_contrasena, cliente_id_int),
-                )
+                cur.execute("UPDATE cuotas SET cliente_id = %s WHERE cliente_id = %s",
+                            (target_id, cliente_id_int))
+                cur.execute("""CREATE TABLE IF NOT EXISTS pagos_cuotas (
+                    id BIGSERIAL PRIMARY KEY,
+                    cliente_id BIGINT NOT NULL,
+                    numero TEXT NOT NULL,
+                    detalle_mueble TEXT NOT NULL,
+                    vencimiento TEXT NOT NULL,
+                    monto_aplicado NUMERIC(14,2) NOT NULL,
+                    recargo_monto NUMERIC(14,2) NOT NULL DEFAULT 0,
+                    fecha_pago TEXT NOT NULL,
+                    creado_en TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )""")
+                cur.execute("UPDATE pagos_cuotas SET cliente_id = %s WHERE cliente_id = %s",
+                            (target_id, cliente_id_int))
+                cur.execute("DELETE FROM clientes WHERE id = %s", (cliente_id_int,))
 
             if datos.nombre is not None:
-                cur.execute(
-                    "UPDATE cuotas SET nombre = %s WHERE cliente_id = %s",
-                    (datos.nombre, cliente_id_int),
-                )
+                cur.execute("UPDATE clientes SET nombre = %s WHERE id = %s",
+                            (datos.nombre.strip(), target_id))
+                cur.execute("UPDATE cuotas SET nombre = %s WHERE cliente_id = %s",
+                            (datos.nombre.strip(), target_id))
+            if nueva_contrasena is not None:
+                cur.execute("UPDATE clientes SET contrasena = %s WHERE id = %s",
+                            (nueva_contrasena, target_id))
+
         conn.commit()
-        return {"ok": True, "mensaje": "Datos del cliente actualizados."}
+        return {
+            "ok": True,
+            "cliente_id_anterior": cliente_id_int,
+            "cliente_id": target_id,
+            "mensaje": "DNI/ID y datos del cliente actualizados correctamente."
+        }
     except HTTPException:
         if conn:
             conn.rollback()
         raise
-    except Exception:
+    except Exception as exc:
         if conn:
             conn.rollback()
-        raise HTTPException(status_code=500, detail="No se pudieron actualizar los datos del cliente.")
+        print(f"Error al editar cliente {cliente_id_int}: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=500, detail="No se pudieron actualizar los datos del cliente. Revisá los logs de Render.")
     finally:
         if conn:
             conn.close()
-
-
 # ============================================================
 # ADMIN - EDITAR UNA CUOTA (MONTO, MUEBLE Y VENCIMIENTO)
 # ============================================================
